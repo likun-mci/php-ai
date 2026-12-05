@@ -72,7 +72,11 @@ class Tools
                 continue;
             }
             if (self::isOpenAiToolDef($tool)) {
-                $out[] = $tool;                       // 已经是目标格式
+                // 已经是目标格式，只把 JSON Schema 里的空对象修正回来
+                if (isset($tool['function']['parameters']) && is_array($tool['function']['parameters'])) {
+                    $tool['function']['parameters'] = self::normalizeSchema($tool['function']['parameters']);
+                }
+                $out[] = $tool;
                 continue;
             }
             if (self::isServerToolDef($tool)) {
@@ -82,15 +86,16 @@ class Tools
             if (!isset($tool['name'])) {
                 continue;
             }
+            $schema = $tool['input_schema']
+                ?? $tool['parameters']
+                ?? ['type' => 'object', 'properties' => new \stdClass()];
             $out[] = [
                 'type'     => 'function',
                 'function' => [
                     'name'        => (string) $tool['name'],
                     'description' => (string) ($tool['description'] ?? ''),
                     // OpenAI 叫 parameters，Anthropic 叫 input_schema，同为 JSON Schema
-                    'parameters'  => $tool['input_schema']
-                        ?? $tool['parameters']
-                        ?? ['type' => 'object', 'properties' => new \stdClass()],
+                    'parameters'  => self::normalizeSchema($schema),
                 ],
             ];
         }
@@ -115,7 +120,9 @@ class Tools
                 $out[] = [
                     'name'         => (string) ($fn['name'] ?? ''),
                     'description'  => (string) ($fn['description'] ?? ''),
-                    'input_schema' => $fn['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()],
+                    'input_schema' => self::normalizeSchema(
+                        $fn['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()]
+                    ),
                 ];
                 continue;
             }
@@ -124,7 +131,11 @@ class Tools
                 continue;
             }
             if (isset($tool['name'])) {
-                $out[] = $tool;                       // 已经是目标格式
+                // 已经是目标格式，只把 JSON Schema 里的空对象修正回来
+                if (isset($tool['input_schema']) && is_array($tool['input_schema'])) {
+                    $tool['input_schema'] = self::normalizeSchema($tool['input_schema']);
+                }
+                $out[] = $tool;
             }
         }
         return $out;
@@ -391,6 +402,104 @@ class Tools
             'pause_turn'     => 'pause_turn',
         ];
         return $map[$r] ?? $r;
+    }
+
+    /**
+     * 修正 JSON Schema 里被 PHP 拍平的空对象
+     *
+     * `json_decode($json, true)` 会把 `{}` 和 `[]` 都变成 PHP 的 `[]`，原样 json_encode
+     * 回去就写成了 `[]`。而 JSON Schema 规定 `properties`、`items`、`additionalProperties`
+     * 以及各子 schema 位置必须是**对象**，DeepSeek / Kimi 这类严格校验的平台会直接 400：
+     *
+     *   Invalid schema for function 'CronList':
+     *   at '/properties': [] is not of type "object"
+     *
+     * 这里递归把「必须为 schema 对象」的位置上的空数组换成 stdClass；`required`、`enum`、
+     * `type`、工具列表这些真正的数组保持原样。
+     *
+     * @param mixed $schema
+     * @return mixed
+     */
+    public static function normalizeSchema($schema)
+    {
+        if (!is_array($schema)) {
+            return $schema;
+        }
+        if (!$schema) {
+            // 空 schema 代表「任意」，编码成 {} 而不是 []
+            return new \stdClass();
+        }
+
+        // bool 或 schema 型关键字
+        foreach (['additionalProperties', 'additionalItems', 'unevaluatedProperties', 'unevaluatedItems'] as $k) {
+            if (!array_key_exists($k, $schema)) {
+                continue;
+            }
+            if (is_array($schema[$k])) {
+                $schema[$k] = self::normalizeSchema($schema[$k]);
+            }
+        }
+
+        // 值为 schema 的 map：空 map 必须是 {} 而不是 []
+        foreach (['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as $k) {
+            if (!isset($schema[$k]) || !is_array($schema[$k])) {
+                continue;
+            }
+            if (!$schema[$k]) {
+                $schema[$k] = new \stdClass();
+                continue;
+            }
+            foreach ($schema[$k] as $name => $sub) {
+                $schema[$k][$name] = self::normalizeSchema($sub);
+            }
+        }
+
+        // dependencies（旧 draft）：属性依赖是字符串数组，schema 依赖才递归
+        if (isset($schema['dependencies']) && is_array($schema['dependencies'])) {
+            if (!$schema['dependencies']) {
+                unset($schema['dependencies']);
+            } elseif (!array_is_list($schema['dependencies'])) {
+                foreach ($schema['dependencies'] as $name => $sub) {
+                    $schema['dependencies'][$name] = self::normalizeSchema($sub);
+                }
+            }
+        }
+
+        // items：单个 schema 或 tuple 数组
+        if (array_key_exists('items', $schema) && is_array($schema['items'])) {
+            if (!$schema['items']) {
+                $schema['items'] = new \stdClass();
+            } elseif (array_is_list($schema['items'])) {
+                foreach ($schema['items'] as $i => $sub) {
+                    $schema['items'][$i] = self::normalizeSchema($sub);
+                }
+            } else {
+                $schema['items'] = self::normalizeSchema($schema['items']);
+            }
+        }
+
+        // 单 schema 型关键字
+        foreach (['contains', 'propertyNames', 'not', 'if', 'then', 'else'] as $k) {
+            if (isset($schema[$k]) && is_array($schema[$k])) {
+                $schema[$k] = self::normalizeSchema($schema[$k]);
+            }
+        }
+
+        // schema 列表：空列表不是合法 schema，删掉
+        foreach (['oneOf', 'anyOf', 'allOf', 'prefixItems'] as $k) {
+            if (!isset($schema[$k]) || !is_array($schema[$k])) {
+                continue;
+            }
+            if (!$schema[$k]) {
+                unset($schema[$k]);
+                continue;
+            }
+            foreach ($schema[$k] as $i => $sub) {
+                $schema[$k][$i] = self::normalizeSchema($sub);
+            }
+        }
+
+        return $schema;
     }
 
     /**

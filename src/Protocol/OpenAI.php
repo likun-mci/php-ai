@@ -65,7 +65,7 @@ class OpenAI implements ProtocolInterface
         'temperature', 'max_tokens', 'max_completion_tokens', 'top_p', 'top_k',
         'stop', 'presence_penalty', 'frequency_penalty', 'seed', 'response_format',
         'system', 'tools', 'tool_choice', 'reasoning_effort', 'thinking',
-        'metadata', 'user', 'parallel_tool_calls',
+        'metadata', 'user', 'parallel_tool_calls', 'prompt_cache_key',
     ];
 
     /**
@@ -111,9 +111,14 @@ class OpenAI implements ProtocolInterface
             $request = $this->applyWebSearch($request, $search);
         }
 
-        // OpenAI 系没有顶层 system 字段，统一格式里的 system 要落到 messages 首位
-        if (!empty($payload['system']) && is_string($payload['system'])) {
-            array_unshift($request['messages'], ['role' => 'system', 'content' => $payload['system']]);
+        // OpenAI 系没有顶层 system 字段，统一格式里的 system 要落到 messages 首位。
+        // Anthropic 客户端发来的 system 是块数组（带 cache_control），必须先拼成文本：
+        // 原样留在顶层会被 Moonshot / Kimi 这类严格校验的平台判为非法参数。
+        if (!empty($payload['system'])) {
+            $system = self::systemText($payload['system']);
+            if ($system !== '') {
+                array_unshift($request['messages'], ['role' => 'system', 'content' => $system]);
+            }
             unset($request['system']);
         }
 
@@ -123,7 +128,54 @@ class OpenAI implements ProtocolInterface
             $request['stream_options'] = ['include_usage' => true];
         }
 
+        // thinking 的写法各家不同：Anthropic 的 adaptive / budget_tokens 不是 OpenAI 系字段，
+        // 原样透传会让严格校验的平台 400。这里只保留两家 OpenAI 兼容平台认得的
+        // type（enabled / disabled）与 Kimi 的 keep，其它键丢掉。
+        if (isset($request['thinking']) && is_array($request['thinking'])) {
+            $thinking = [];
+            if (isset($request['thinking']['type'])
+                && in_array($request['thinking']['type'], ['enabled', 'disabled'], true)) {
+                $thinking['type'] = $request['thinking']['type'];
+            }
+            if (isset($request['thinking']['keep'])) {
+                $thinking['keep'] = $request['thinking']['keep'];
+            }
+            if ($thinking) {
+                $request['thinking'] = $thinking;
+            } else {
+                unset($request['thinking']);
+            }
+        }
+
         return $request;
+    }
+
+    /**
+     * system 统一成纯文本
+     *
+     * 统一格式允许字符串，也允许 Anthropic 的块数组：
+     * `[{type:'text', text:'…', cache_control:{…}}, …]`。
+     * OpenAI 系只认字符串，直接拼起来；cache_control 这类缓存标记在 OpenAI 系没有对应字段。
+     *
+     * @param mixed $system
+     */
+    protected static function systemText($system): string
+    {
+        if (is_string($system)) {
+            return $system;
+        }
+        if (!is_array($system)) {
+            return '';
+        }
+        $text = '';
+        foreach ($system as $block) {
+            if (is_string($block)) {
+                $text .= ($text === '' ? '' : "\n\n") . $block;
+            } elseif (is_array($block) && ($block['type'] ?? '') === 'text') {
+                $text .= ($text === '' ? '' : "\n\n") . (string) ($block['text'] ?? '');
+            }
+        }
+        return $text;
     }
     
     /**

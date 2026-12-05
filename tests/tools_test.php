@@ -384,6 +384,44 @@ foreach (array_keys(Protocols::all()) as $key) {
 }
 check(empty($bad), '40 个协议的 tools 均正确落入请求体', implode(', ', $bad));
 
+// ---------------------------------------------------------------
+// 七、JSON Schema 空对象与 Anthropic system 块
+// ---------------------------------------------------------------
+echo "\n=== 七、空对象 schema 与 system 块 ===\n\n";
+
+$emptyProps = \Ai\Helpers\Tools::toOpenAiDefs([[
+    'type'     => 'function',
+    'function' => [
+        'name'       => 'CronList',
+        'parameters' => ['type' => 'object', 'properties' => [], 'additionalProperties' => false],
+    ],
+]]);
+check(
+    strpos(json_encode($emptyProps), '"properties":{}') !== false,
+    '无参工具 properties 编码为 {}',
+    json_encode($emptyProps)
+);
+
+$sysProto = new \Ai\Protocol\OpenAI();
+$sysReq = $sysProto->buildRequest([
+    'model'    => 'm',
+    'messages' => [['role' => 'user', 'content' => 'x']],
+    'system'   => [
+        ['type' => 'text', 'text' => 'A', 'cache_control' => ['type' => 'ephemeral']],
+        ['type' => 'text', 'text' => 'B'],
+    ],
+    'thinking' => ['type' => 'adaptive', 'display' => 'summarized'],
+]);
+check(
+    ($sysReq['messages'][0]['role'] ?? '') === 'system'
+        && ($sysReq['messages'][0]['content'] ?? '') === "A\n\nB",
+    'Anthropic system 块拼成 system 消息'
+);
+check(
+    !isset($sysReq['system']) && !isset($sysReq['thinking']),
+    'Anthropic 专属 system/thinking 不残留到 OpenAI 请求'
+);
+
 echo "\n", str_repeat('=', 60), "\n";
 if ($failures) {
     echo count($failures) . " 项未通过：\n";
